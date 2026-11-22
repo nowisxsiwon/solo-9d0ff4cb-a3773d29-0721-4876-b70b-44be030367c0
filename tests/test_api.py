@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from contextlib import asynccontextmanager
 
 import httpx
@@ -165,6 +166,13 @@ async def test_line_config_proxy_and_listing():
 
         resp = await client.post("/api/lines/nope/config", json={"down": True})
         assert resp.status_code == 404
+        assert (await client.post("/api/lines/nope/stats/reset")).status_code == 404
+
+        # 统计清零走主服务代理，可清掉累计计数。
+        ea.stats.received = ea.stats.echoed = 5
+        reset = await client.post("/api/lines/a/stats/reset")
+        assert reset.status_code == 200
+        assert reset.json()["received"] == 0 and reset.json()["echoed"] == 0
 
 
 async def test_validation():
@@ -181,3 +189,117 @@ async def test_validation():
         assert (
             await client.post("/api/line/switch", json={"line": "z"})
         ).status_code == 404
+
+
+async def test_quota_config_proxy_and_stats_fields():
+    """在线调整总槽位与短包保留数；统计里有待发数与额度丢弃数。"""
+    async with stack() as (client, ea, _):
+        resp = await client.post(
+            "/api/lines/a/config", json={"total_slots": 5, "short_reserved": 2}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["total_slots"] == 5
+        assert resp.json()["short_reserved"] == 2
+        assert ea.cfg.total_slots == 5 and ea.cfg.short_reserved == 2
+
+        stats = (await client.get("/api/lines")).json()[0]["stats"]
+        for key in ("pending", "long_pending", "short_pending",
+                    "dropped_quota", "active_timers", "timer_bound"):
+            assert key in stats, key
+        assert stats["pending"] == 0
+        assert stats["timer_bound"] == 1
+
+
+async def test_quota_patch_rejected_when_backlog_exceeds_new_limit():
+    """待发总数或长包数超过拟设额度时，整次修改被拒绝，配置保持原值。"""
+    async with stack() as (client, ea, _):
+        # 用长延迟堆积待发包：总槽位 10、短包保留 0 → 长包额度 10。
+        assert (await client.post(
+            "/api/lines/a/config", json={"delay_ms": 1500, "total_slots": 10,
+                                         "short_reserved": 0}
+        )).status_code == 200
+        # 用独立套接字发包（不要用回显线路自己的 UDP 口，否则回包会再次入队）。
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender.bind(("127.0.0.1", 0))
+        try:
+            for _ in range(6):
+                sender.sendto(b"L" * 100, ("127.0.0.1", ea.udp_port))
+            for _ in range(100):
+                if ea.stats.pending >= 6:
+                    break
+                await asyncio.sleep(0.02)
+            assert ea.stats.pending == 6 and ea.stats.long_pending == 6
+
+            # 新总槽位 5 < 待发 6 → 拒绝，且两边配置都没变。
+            resp = await client.post("/api/lines/a/config", json={"total_slots": 5})
+            assert resp.status_code == 409
+            assert "本次修改被整体拒绝" in resp.json()["detail"]
+            assert ea.cfg.total_slots == 10
+
+            # 总槽位不变(6)、保留 2 → 长包额度 4 < 当前长包 6 → 拒绝。
+            resp = await client.post(
+                "/api/lines/a/config", json={"total_slots": 6, "short_reserved": 2}
+            )
+            assert resp.status_code == 409
+            assert "长包" in resp.json()["detail"]
+            assert ea.cfg.short_reserved == 0 and ea.cfg.total_slots == 10
+
+            # 只改保留数、不改槽位：拟设长包额度 10-4=6 >= 当前 6 → 允许。
+            resp = await client.post("/api/lines/a/config", json={"short_reserved": 4})
+            assert resp.status_code == 200
+            assert resp.json()["short_reserved"] == 4
+            # 短包保留数超过总槽位：拒绝。
+            resp = await client.post(
+                "/api/lines/a/config", json={"total_slots": 3, "short_reserved": 4}
+            )
+            assert resp.status_code == 409
+
+            # 等延迟回包全部释放，避免影响同进程其他用例。
+            for _ in range(150):
+                if ea.stats.pending == 0:
+                    break
+                await asyncio.sleep(0.02)
+            await client.post("/api/lines/a/config", json={"delay_ms": 10})
+        finally:
+            sender.close()
+
+
+async def test_quota_drop_and_backlog_visible_in_line_stats():
+    """线上真实发短包/长包：额度不足时丢弃新包，统计可见。"""
+    async with stack() as (client, ea, _):
+        assert (await client.post(
+            "/api/lines/a/config",
+            json={"delay_ms": 300, "total_slots": 3, "short_reserved": 1},
+        )).status_code == 200
+        # 长包额度 = 3-1 = 2，连发 4 个 → 收 2 丢 2。
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender.bind(("127.0.0.1", 0))
+        try:
+            for _ in range(4):
+                sender.sendto(b"L" * 100, ("127.0.0.1", ea.udp_port))
+            # 短包可占剩下的 1 个总槽位 → 收 1 丢 1。
+            for _ in range(2):
+                sender.sendto(b"S" * 10, ("127.0.0.1", ea.udp_port))
+            for _ in range(100):
+                if ea.stats.pending == 3 and ea.stats.dropped_quota == 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert ea.stats.long_pending == 2
+            assert ea.stats.short_pending == 1
+            assert ea.stats.dropped_quota == 3
+
+            stats = {l["name"]: l for l in (await client.get("/api/lines")).json()}[
+                "a"
+            ]["stats"]
+            assert stats["pending"] == 3
+            assert stats["dropped_quota"] == 3
+
+            # 300ms 延迟到期后全部发出、槽位归零。
+            for _ in range(150):
+                if ea.stats.pending == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert ea.stats.pending == 0
+            assert ea.stats.echoed == 3
+        finally:
+            sender.close()

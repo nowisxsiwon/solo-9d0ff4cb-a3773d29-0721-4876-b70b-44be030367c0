@@ -11,23 +11,27 @@ from echo.server import EchoProtocol, LineConfig, LineStats, create_echo_app
 
 
 @asynccontextmanager
-async def raw_echo(max_size=65507, delay_ms=0, down=False):
+async def raw_echo(max_size=65507, delay_ms=0, down=False,
+                   total_slots=64, short_reserved=8):
     """只起 UDP 回显（无 HTTP 控制口），供引擎级测试使用。"""
-    cfg = LineConfig(max_size=max_size, delay_ms=delay_ms, down=down)
+    cfg = LineConfig(max_size=max_size, delay_ms=delay_ms, down=down,
+                     total_slots=total_slots, short_reserved=short_reserved)
     stats = LineStats()
     loop = asyncio.get_running_loop()
-    transport, _ = await loop.create_datagram_endpoint(
+    transport, protocol = await loop.create_datagram_endpoint(
         lambda: EchoProtocol(cfg, stats), local_addr=("127.0.0.1", 0)
     )
     port = transport.get_extra_info("sockname")[1]
     try:
-        yield SimpleNamespace(cfg=cfg, stats=stats, port=port)
+        yield SimpleNamespace(cfg=cfg, stats=stats, port=port, protocol=protocol)
     finally:
+        protocol.queue.close()
         transport.close()
 
 
 @asynccontextmanager
-async def full_echo(name, max_size=65507, delay_ms=0, down=False):
+async def full_echo(name, max_size=65507, delay_ms=0, down=False,
+                    total_slots=64, short_reserved=8):
     """起完整回显线路（UDP + HTTP 控制口），供 API 级测试使用。"""
     echo_app = create_echo_app(
         line_name=name,
@@ -36,6 +40,8 @@ async def full_echo(name, max_size=65507, delay_ms=0, down=False):
         max_size=max_size,
         delay_ms=delay_ms,
         down=down,
+        total_slots=total_slots,
+        short_reserved=short_reserved,
     )
     server = uvicorn.Server(
         uvicorn.Config(echo_app, host="127.0.0.1", port=0, log_level="error")

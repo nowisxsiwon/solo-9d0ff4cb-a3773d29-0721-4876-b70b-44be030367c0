@@ -5,30 +5,42 @@
 #
 # 线路 a：窄线，超过 1500 字节的包丢弃，回包延迟 30ms
 # 线路 b：宽线，超过 4000 字节的包丢弃，回包延迟 80ms
-# 运行中可用 POST /api/lines/{name}/config 改参数（超长丢包/延迟/断线）。
+# 运行中可用 POST /api/lines/{name}/config 改参数
+# （超长丢包/延迟/断线/总槽位 total_slots/短包保留 short_reserved）。
+# 回显线路的 UDP 与控制口也映射到宿主机，便于用裸 UDP 突发发包核对额度。
 
 services:
   echo-a:
     build: .
     image: udp-line-measure
     command: ["python", "-m", "echo.server"]
+    ports:
+      - "9001:9001/udp"
+      - "9101:9101"
     environment:
       LINE_NAME: a
       UDP_PORT: "9001"
       CTRL_PORT: "9101"
       MAX_SIZE: "1500"
       DELAY_MS: "30"
+      TOTAL_SLOTS: "64"
+      SHORT_RESERVED: "8"
 
   echo-b:
     build: .
     image: udp-line-measure
     command: ["python", "-m", "echo.server"]
+    ports:
+      - "9002:9002/udp"
+      - "9102:9102"
     environment:
       LINE_NAME: b
       UDP_PORT: "9002"
       CTRL_PORT: "9102"
       MAX_SIZE: "4000"
       DELAY_MS: "80"
+      TOTAL_SLOTS: "64"
+      SHORT_RESERVED: "8"
 
   app:
     build: .

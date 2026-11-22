@@ -4,8 +4,9 @@
 - ``GET  /api/measurements/{id}``  查询测量进度与逐包事件
 - ``GET  /api/recommendation``     查看当前建议（无建议时为 null）
 - ``POST /api/line/switch``        切线：立即撤下旧建议并推进 epoch
-- ``GET  /api/lines``              两条回显线路的实时配置与统计
-- ``POST /api/lines/{name}/config`` 调整线路模拟参数（超长丢包/延迟/断线）
+- ``GET  /api/lines``              两条回显线路的实时配置与统计（含待发数与额度丢弃数）
+- ``POST /api/lines/{name}/config`` 调整线路模拟参数（超长丢包/延迟/断线/待发额度）
+- ``POST /api/lines/{name}/stats/reset`` 清零该线路累计统计
 - ``GET  /docs``                   Swagger 交互式演示
 """
 from __future__ import annotations
@@ -49,6 +50,15 @@ class LineConfigPatch(BaseModel):
     )
     delay_ms: int | None = Field(default=None, ge=0, le=60_000, description="回包延迟")
     down: bool | None = Field(default=None, description="断线开关")
+    total_slots: int | None = Field(
+        default=None, ge=0, le=1_000_000, description="待发队列总槽位数"
+    )
+    short_reserved: int | None = Field(
+        default=None,
+        ge=0,
+        le=1_000_000,
+        description="总槽位中预留给短包（<=64B）的数量",
+    )
 
 
 def measurement_view(rec: Measurement) -> dict:
@@ -169,14 +179,18 @@ def create_app(lines: dict[str, LineEndpoint] | None = None) -> FastAPI:
             *(_fetch_line(name, ep) for name, ep in manager.lines.items())
         )
 
-    @app.post("/api/lines/{name}/config", summary="调整线路模拟参数")
-    async def set_line_config(name: str, patch: LineConfigPatch) -> dict:
+    def _line_or_404(name: str) -> LineEndpoint:
         ep = manager.lines.get(name)
         if ep is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"未知线路 {name!r}，可选: {sorted(manager.lines)}",
             )
+        return ep
+
+    @app.post("/api/lines/{name}/config", summary="调整线路模拟参数")
+    async def set_line_config(name: str, patch: LineConfigPatch) -> dict:
+        ep = _line_or_404(name)
         try:
             resp = await http.post(
                 f"{ep.ctrl_url}/config",
@@ -184,7 +198,25 @@ def create_app(lines: dict[str, LineEndpoint] | None = None) -> FastAPI:
             )
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code, detail=str(exc))
+            # 额度调整被线路拒绝（409）时，把原因透传给调用方。
+            detail: object = str(exc)
+            try:
+                detail = exc.response.json().get("detail", detail)
+            except ValueError:
+                pass
+            raise HTTPException(
+                status_code=exc.response.status_code, detail=detail
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"线路控制口不可达: {exc}")
+        return resp.json()
+
+    @app.post("/api/lines/{name}/stats/reset", summary="清零线路累计统计")
+    async def reset_line_stats(name: str) -> dict:
+        ep = _line_or_404(name)
+        try:
+            resp = await http.post(f"{ep.ctrl_url}/stats/reset")
+            resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"线路控制口不可达: {exc}")
         return resp.json()
